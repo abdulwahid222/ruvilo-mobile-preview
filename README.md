@@ -5,11 +5,11 @@ The hosted visual preview is at https://abdulwahid222.github.io/ruvilo-mobile-pr
 ## Included
 
 - Dashboard balances, recent transactions, payment method labels, and invoice-number search.
-- A **Bills** screen with sales and purchases, the sales-minus-purchases difference, search, paid/unpaid filters, edit, PDF preview, JPG sharing to WhatsApp, PDF download and print, and an **Open WhatsApp chat** link when the bill has a customer phone number.
+- A **Bills** screen with sales and purchases, the sales-minus-purchases difference, search, paid/unpaid filters, edit, one **Share to WhatsApp** action with the bill attached as JPG, and a separate PDF download.
 - A searchable saved-party picker and item picker. The party field can also accept a one-time customer name.
 - A visible quantity field that works on mobile. **Basic** PDFs keep quantity × rate together and support long descriptions; **Tally format** PDFs show HSN/SAC, quantity, rate, GST, and amount columns.
 - Invoice and credit-bill choices, editable invoice number, prefix/serial settings, payment status, payment method, due date, PO number, and place of supply.
-- A floating **+** action sheet for the working sales invoice, receipt, purchase, and payment-out flows. Return/credit-note, quotation, challan, proforma, debit-note, purchase-order, and expense documents are not implemented yet.
+- The **+** action sheet lists the reference sales and purchase transaction types. Invoice, received payment, purchase, and payment out work now; the other document choices are clearly marked Coming soon until their records and reports are implemented.
 - In Tally format, GST can be presented as CGST + SGST or IGST; the user selects the tax treatment. The PDF includes the existing supplier and customer business details, GSTINs when applicable, place of supply, HSN/SAC, item quantities, rates, tax split, and totals.
 - Optional UPI QR image and authorized-signature image uploads for invoices, plus payment details and notes.
 - Invoice preferences in **More**: default format, discount timing, due period, terms, and optional payment details printed on the PDF.
@@ -17,9 +17,9 @@ The hosted visual preview is at https://abdulwahid222.github.io/ruvilo-mobile-pr
 - **More** now opens with a business identity card, a sample invoice preview, and direct links to business details, invoice design/payment settings, and invoice numbering. Business name, phone, email, GSTIN, address, logo, and invoice color are editable.
 - **Save bill** stores the bill and opens Bills. Viewing, sharing, printing, and downloading the PDF are separate actions.
 
-## WhatsApp JPG sharing
+## WhatsApp sharing
 
-On a supported phone browser over HTTPS, **WhatsApp JPG** opens the system share menu with the invoice pages attached as JPG images rendered from the same bill layout; choose WhatsApp, select the recipient, and tap Send. PDF download and print remain available. **Open WhatsApp chat** opens the customer chat using the saved phone number and prefills an invoice message. WhatsApp web links cannot attach a local image file automatically, so **Open WhatsApp chat** opens the saved customer conversation and the image must be attached there manually. The user still confirms and sends the message.
+On a supported phone browser over HTTPS, the single **Share to WhatsApp** action opens the phone share menu with the invoice pages attached as JPG images from the same bill layout. The customer number is included in the share text when present. Choose WhatsApp, select that customer, and tap Send. A website cannot force WhatsApp to a specific chat or send without confirmation; that requires WhatsApp to handle the final recipient and send step. Download PDF remains a separate action.
 
 ## Data and sharing limits
 
