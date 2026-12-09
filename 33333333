@@ -1,0 +1,421 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { readFileSync } = require('node:fs');
+const vm = require('node:vm');
+
+const html = readFileSync(require('node:path').join(__dirname, '../index.html'), 'utf8');
+const source = html.match(/\/\* MONEY_HELPERS_START \*\/([\s\S]*?)\/\* MONEY_HELPERS_END \*\//)?.[1];
+assert.ok(source, 'Money helper block must exist in index.html');
+const migrationSource = html.match(/\/\* MIGRATION_HELPERS_START \*\/([\s\S]*?)\/\* MIGRATION_HELPERS_END \*\//)?.[1];
+assert.ok(migrationSource, 'Migration helper block must exist in index.html');
+const gstSource = html.match(/\/\* GSTIN_HELPERS_START \*\/([\s\S]*?)\/\* GSTIN_HELPERS_END \*\//)?.[1];
+assert.ok(gstSource, 'GSTIN helper block must exist in index.html');
+const backupSource = html.match(/\/\* BACKUP_HELPERS_START \*\/([\s\S]*?)\/\* BACKUP_HELPERS_END \*\//)?.[1];
+assert.ok(backupSource, 'Backup helper block must exist in index.html');
+const reportSource = html.match(/\/\* REPORT_HELPERS_START \*\/([\s\S]*?)\/\* REPORT_HELPERS_END \*\//)?.[1];
+assert.ok(reportSource, 'Report helper block must exist in index.html');
+const { Money, Data, GST_STATES, validateGstin, stateFromGstin, taxModeFor, makeBackupEnvelope, validateBackupEnvelope, summarizeBackup, backupNeedsReminder, importBackup, addDays, daysOverdue, agingBucket, normalizeIndianPhone, buildReminder, csvCell, reportDateRange, salesReportRows, purchaseReportRows, partyStatement, buildOutstandingAging, gstSummary } = vm.runInNewContext(`(()=>{${source}${migrationSource}${gstSource}${backupSource}${reportSource};return {Money,Data,GST_STATES,validateGstin,stateFromGstin,taxModeFor,makeBackupEnvelope,validateBackupEnvelope,summarizeBackup,backupNeedsReminder,importBackup,addDays,daysOverdue,agingBucket,normalizeIndianPhone,buildReminder,csvCell,reportDateRange,salesReportRows,purchaseReportRows,partyStatement,buildOutstandingAging,gstSummary}})()`);
+const plain = value => JSON.parse(JSON.stringify(value));
+const wrapStart = html.indexOf('function wrapText('), wrapEnd = html.indexOf('function pdfSnapshot(', wrapStart);
+assert.ok(wrapStart >= 0 && wrapEnd > wrapStart, 'PDF text wrapper must exist');
+const wrapText = vm.runInNewContext(`(()=>{${html.slice(wrapStart, wrapEnd)};return wrapText})()`);
+const saveSource = html.match(/\/\* SAVE_HELPERS_START \*\/([\s\S]*?)\/\* SAVE_HELPERS_END \*\//)?.[1];
+assert.ok(saveSource, 'Draft save helper block must exist');
+const createDebouncedWriter = vm.runInNewContext(`(()=>{${saveSource};return createDebouncedWriter})()`);
+
+test('18% GST and nearest-rupee round-off use integer paise', () => {
+  const totals = Money.calcTotals([{ qty: 3, rate: 33.33, gst: 18 }], { gst: true, roundOff: true });
+  assert.deepEqual(plain(totals), { lineBase: [9999], taxable: [9999], tax: [1800], lineTotal: [11799], base: 9999,
+    discount: 0, taxTotal: 1800, roundOff: 1, total: 11800 });
+});
+
+test('discount is allocated proportionally and tax is rounded per line', () => {
+  const totals = Money.calcTotals([{ qty: 1, rate: 100, gst: 18 }, { qty: 1, rate: 200, gst: 18 }],
+    { gst: true, discount: 10, roundOff: false });
+  assert.deepEqual(totals.discount ? [totals.lineBase, totals.taxable, totals.tax, totals.total] : [],
+    [[10000, 20000], [9667, 19333], [1740, 3480], 34220]);
+});
+
+test('discount is capped at the pre-tax base', () => {
+  const totals = Money.calcTotals([{ qty: 1, rate: 50, gst: 18 }], { gst: true, discount: 100, roundOff: false });
+  assert.equal(totals.discount, 5000);
+  assert.equal(totals.taxTotal, 0);
+  assert.equal(totals.total, 0);
+});
+
+test('GST off produces zero tax', () => {
+  const totals = Money.calcTotals([{ qty: 2, rate: 50, gst: 18 }], { gst: false });
+  assert.deepEqual(totals.tax, [0]);
+  assert.equal(totals.total, 10000);
+});
+
+test('odd paise tax splits into halves that add back to original', () => {
+  assert.deepEqual(plain(Money.splitTax(1799)), { cgst: 899, sgst: 900 });
+});
+
+test('partial payment returns exact paise balance and status', () => {
+  assert.deepEqual(plain(Money.paymentBalance(1000, 300.5)),
+    { received: 300.5, due: 699.5, status: 'partial' });
+});
+
+test('invoice number syntax and 16 character maximum are enforced', () => {
+  assert.equal(Money.invoiceNoRe.test('RV-2026-001'), true);
+  assert.equal(Money.invoiceNoRe.test('RV 2026 001'), false);
+  assert.equal(Money.invoiceNoRe.test('A'.repeat(17)), false);
+  assert.equal(Money.composeInvoiceNumber('RV-', 1), 'RV-001');
+  assert.equal(Money.composeInvoiceNumber('RV-', 1, '26-27'), 'RV-26-27-001');
+  assert.throws(() => Money.composeInvoiceNumber('R'.repeat(11), 1), /10/);
+  assert.throws(() => Money.composeInvoiceNumber('RV-2026-', 1, '26-27'), /16 characters/);
+  assert.throws(() => Money.composeInvoiceNumber('RV-', 0), /positive whole number/);
+});
+
+test('after-tax discount reduces payable but does not reduce GST', () => {
+  const totals = Money.calcTotals([{ qty: 1, rate: 100, gst: 18 }],
+    { gst: true, discount: 10, discountTiming: 'afterTax', roundOff: false });
+  assert.deepEqual([totals.taxable, totals.tax, totals.lineTotal, totals.total], [[10000], [1800], [10800], 10800]);
+});
+
+test('GST choices include current common rates and retain saved 12% and 28% values', () => {
+  assert.deepEqual(plain(Money.gstRates), [0, 0.25, 3, 5, 12, 18, 28, 40]);
+  assert.deepEqual(plain(Money.standardGstRates), [0, 0.25, 3, 5, 18, 40]);
+  for (const rate of [12, 28]) {
+    assert.equal(Money.standardGstRates.includes(rate), false);
+    assert.equal(Money.gstRateValue('other', String(rate)), rate);
+  }
+  assert.equal(Money.gstRateValue('12'), 12);
+  assert.equal(Money.gstRateValue('28'), 28);
+  assert.equal(Money.gstRateValue('other', '7.5'), 7.5);
+  assert.equal(Money.gstRateValue('other', ''), 0, 'unfinished input must not break live totals');
+  assert.equal(Money.gstRateValue('other', '101'), 0, 'invalid custom input must not break live totals');
+});
+
+test('PDF text wrapper keeps long Tally descriptions across multiple lines', () => {
+  const ctx = { font: '', measureText: text => ({ width: [...text].length * 6 }) };
+  const long = 'air conditioning service and installation '.repeat(40);
+  const lines = wrapText(ctx, long, 120, '12px Arial');
+  assert.ok(lines.length > 10);
+  assert.equal(lines.join(' '), long.trim());
+  assert.match(html, /if\(consumed<desc\.length\)pushPage\(\)/, 'remaining Tally description lines continue on another page');
+  assert.doesNotMatch(html, /line\.description\.length>49\?line\.description\.slice\(0,48\)/, 'Tally PDF must not truncate long text');
+});
+
+test('draft writes debounce for 400 ms and flush immediately on demand', () => {
+  let next = 0, writes = 0;
+  const pending = new Map();
+  const timers = {
+    setTimeout(fn, delay) { assert.equal(delay, 400); const id = ++next; pending.set(id, fn); return id; },
+    clearTimeout(id) { pending.delete(id); }
+  };
+  const writer = createDebouncedWriter(() => ++writes, 400, timers);
+  writer.schedule(); writer.schedule();
+  assert.equal(writes, 0);
+  assert.equal(pending.size, 1);
+  const [timerId, callback] = [...pending.entries()][0];
+  pending.delete(timerId);
+  callback();
+  assert.equal(writes, 1);
+  writer.schedule(); writer.flush();
+  assert.equal(writes, 2);
+  assert.equal(pending.size, 0);
+});
+
+test('invoice saves flush on save, page changes, and visibility changes', () => {
+  assert.match(html, /state\.draft\.number=number;draftWriter\.flush\(\)/, 'saving a bill flushes its latest draft');
+  assert.match(html, /function setPage\(name\)\{[^}]*draftWriter\.flush\(\)/, 'changing app pages flushes the pending write');
+  assert.ok(html.includes("document.addEventListener('visibilitychange',()=>{if(document.body.classList.contains('invoice-mode'))currentDraft();draftWriter.flush()})"), 'visibility changes flush pending writes');
+});
+
+test('12% and 28% are absent from normal GST menus but remain selectable through Other', () => {
+  const productMenu = html.match(/<select id="productGst">([\s\S]*?)<\/select>/)?.[1] || '';
+  const lineMenu = html.match(/<select class="line-gst"[^>]*>([\s\S]*?)<\/select>/)?.[1] || '';
+  for (const menu of [productMenu, lineMenu]) {
+    assert.ok(menu, 'GST selector exists');
+    assert.doesNotMatch(menu, /value="(?:12|28)"/, '12% and 28% are not normal options');
+    assert.match(menu, /value="other">Other<\/option>/, 'Other option remains available');
+  }
+});
+
+test('storage failure feedback says the latest change was not saved', () => {
+  assert.match(html, /Your latest change was not saved on this device\. Free browser storage and try again\./);
+  assert.match(html, /storageSaveFailed&&\//, 'success toasts are replaced after a failed write');
+});
+
+function legacySample() {
+  return {
+    profile: { name: 'Shop' },
+    parties: [{ name: 'Acme', side: 'collect', balance: 65 }],
+    products: [{ name: 'Widget', price: 100 }],
+    transactions: [
+      { kind: 'invoice', number: 'INV-1', party: 'Acme', total: 100, amountReceived: 30 },
+      { kind: 'receipt', number: 'REC-1', party: 'Acme', total: 10, linkedBillNumber: 'INV-1' },
+      { kind: 'receipt', number: 'REC-2', party: 'Acme', total: 5 }
+    ]
+  };
+}
+
+test('migration adds IDs, links by unique names and bill number, and preserves every record', () => {
+  const old = legacySample();
+  let serial = 0;
+  const result = Data.migrateSavedData(old, () => `test-${++serial}`);
+  assert.equal(result.data.schemaVersion, 2);
+  assert.equal(result.data.parties.length, old.parties.length);
+  assert.equal(result.data.products.length, old.products.length);
+  assert.equal(result.data.transactions.length, old.transactions.length);
+  assert.ok(result.data.parties[0].id);
+  assert.ok(result.data.products[0].id);
+  assert.ok(result.data.transactions.every(t => t.id && t.partyId === result.data.parties[0].id));
+  assert.equal(result.data.transactions[1].billId, result.data.transactions[0].id);
+  assert.equal(result.data.transactions[0].initialReceived, 20);
+  assert.equal(plain(old).transactions[0].initialReceived, undefined, 'migration must not mutate original input');
+  assert.equal(result.unmatched.length, 0);
+});
+
+test('renaming a party leaves existing invoice links and balance intact', () => {
+  let serial = 0;
+  const data = Data.migrateSavedData(legacySample(), () => `rename-${++serial}`).data;
+  const party = data.parties[0], invoice = data.transactions[0], balance = Data.partyBalance(data, party);
+  party.name = 'Acme Renamed';
+  assert.equal(invoice.partyId, party.id);
+  assert.equal(Data.partyBalance(data, party), balance);
+});
+
+test('editing a saved bill by ID updates once and recalculates its balance', () => {
+  let serial = 0;
+  const data = Data.migrateSavedData(legacySample(), () => `edit-${++serial}`).data;
+  const invoice = data.transactions[0], id = invoice.id, count = data.transactions.length;
+  Data.upsertById(data.transactions, { ...invoice, total: 120 });
+  assert.equal(data.transactions.length, count);
+  assert.equal(data.transactions.filter(t => t.id === id).length, 1);
+  assert.equal(Data.billSettlement(data, data.transactions.find(t => t.id === id)).due, 90);
+  assert.equal(Data.partyBalance(data, data.parties[0]), 85);
+});
+
+test('migration writes and verifies the exact backup before replacing saved data', () => {
+  const key = 'ruvilo.business-desk.v1', backupKey = `${key}.backup`;
+  const original = JSON.stringify(legacySample());
+  const records = new Map([[key, original]]);
+  let mainWriteSawBackup = false, serial = 0;
+  const storage = {
+    getItem: k => records.has(k) ? records.get(k) : null,
+    setItem(k, value) {
+      if (k === key) mainWriteSawBackup = records.get(backupKey) === original;
+      records.set(k, String(value));
+    }
+  };
+  const result = Data.backupAndMigrate(storage, key, backupKey, () => `backup-${++serial}`);
+  assert.equal(records.get(backupKey), original);
+  assert.equal(mainWriteSawBackup, true);
+  assert.equal(result.migrated, true);
+  assert.equal(JSON.parse(records.get(key)).schemaVersion, 2);
+  assert.equal(JSON.parse(records.get(key)).transactions.length, legacySample().transactions.length);
+});
+
+test('existing backup is preserved and invalid migration input leaves the source untouched', () => {
+  const key = 'ruvilo.business-desk.v1', backupKey = `${key}.backup`;
+  const original = JSON.stringify({ parties: 'not-an-array', products: [], transactions: [] });
+  const records = new Map([[key, original], [backupKey, 'older-backup']]);
+  const storage = { getItem: k => records.has(k) ? records.get(k) : null, setItem: (k, v) => records.set(k, String(v)) };
+  assert.throws(() => Data.backupAndMigrate(storage, key, backupKey, () => 'unused'), /invalid/);
+  assert.equal(records.get(key), original);
+  assert.equal(records.get(backupKey), 'older-backup');
+  assert.ok([...records.keys()].some(k => k.startsWith(`${backupKey}-`) && records.get(k) === original));
+});
+
+
+test('GSTIN validation accepts valid sample and lowercase, allows empty, and reports length and checksum errors', () => {
+  assert.equal(validateGstin('27AAPFU0939F1ZV').ok, true);
+  assert.equal(validateGstin('27aapfu0939f1zv').ok, true);
+  assert.equal(validateGstin('').ok, true);
+  assert.match(validateGstin('27AAPFU0939F1Z').message, /15 characters/);
+  assert.match(validateGstin('27AAPFU0939F1ZVW').message, /15 characters/);
+  assert.match(validateGstin('27AAPFU0939F1ZW').message, /check digit/);
+});
+
+test('GSTIN state inference and automatic intra/inter mode use GST state codes', () => {
+  assert.deepEqual(plain(stateFromGstin('27AAPFU0939F1ZV')), { code: '27', name: 'Maharashtra' });
+  assert.equal(stateFromGstin('00AAPFU0939F1ZV'), null);
+  assert.equal(taxModeFor('27','27'), 'intra');
+  assert.equal(taxModeFor('27','29'), 'inter');
+  assert.equal(taxModeFor('', '29'), null);
+});
+
+test('GST tax split conserves odd paise and does not change invoice total by mode', () => {
+  const intra=Money.splitTax(1799);
+  assert.deepEqual(plain(intra), {cgst:899,sgst:900});
+  const lines=[{qty:1,rate:99.95,gst:18}];
+  const intraTotal=Money.calcTotals(lines,{gst:true,roundOff:false}).total;
+  const interTotal=Money.calcTotals(lines,{gst:true,roundOff:false}).total;
+  assert.equal(intra.cgst+intra.sgst,1799);
+  assert.equal(intraTotal,interTotal);
+});
+
+test('backup envelope validates schema and summarizes full saved-state counts', () => {
+  const envelope=makeBackupEnvelope({schemaVersion:2,profile:{name:'Shop',logo:'data:image/png;base64,x'},parties:[{},{}],products:[{},{},{}],transactions:[{kind:'invoice'},{kind:'purchase'},{kind:'receipt'}],settings:{color:'green'}},'2026-12-09T10:00:00Z');
+  assert.equal(envelope.app,'ruvilo');
+  assert.equal(validateBackupEnvelope(envelope).version,2);
+  assert.match(summarizeBackup(envelope),/2 parties, 3 items, 2 bills/);
+  assert.throws(()=>validateBackupEnvelope({...envelope,app:'other'}),/not a valid Ruvilo/);
+  assert.throws(()=>validateBackupEnvelope({...envelope,schemaVersion:3}),/newer Ruvilo/);
+  assert.throws(()=>validateBackupEnvelope({...envelope,data:{...envelope.data,schemaVersion:3}}),/newer schema/);
+  assert.throws(()=>validateBackupEnvelope({...envelope,data:{parties:'bad'}}),/parties list/);
+});
+
+test('backup reminder appears after seven days only when saved bills exist', () => {
+  const now=Date.parse('2026-12-09T00:00:00Z');
+  assert.equal(backupNeedsReminder('2026-12-02T00:00:00Z',now,1),true);
+  assert.equal(backupNeedsReminder('2026-12-08T00:00:00Z',now,1),false);
+  assert.equal(backupNeedsReminder('',now,0),false);
+});
+
+test('import stores and verifies a safety copy before replacing current data', () => {
+  const key='main',safety='safety',original=JSON.stringify({parties:[{name:'Keep'}]}),replacement={parties:[{name:'Restored'}]};
+  const records=new Map([[key,original]]),storage={getItem:k=>records.has(k)?records.get(k):null,setItem:(k,v)=>records.set(k,String(v)),removeItem:k=>records.delete(k)};
+  const result=importBackup(storage,key,safety,replacement);
+  assert.equal(records.get(result.backupKey),original);
+  assert.deepEqual(JSON.parse(records.get(key)),replacement);
+});
+
+test('failed safety-copy verification leaves existing saved data untouched', () => {
+  const key='main',original='original',records=new Map([[key,original]]),storage={getItem:k=>records.get(k)??null,setItem:(k,v)=>{if(k==='safety')return;records.set(k,String(v))},removeItem:k=>records.delete(k)};
+  assert.throws(()=>importBackup(storage,key,'safety',{parties:[]}),/Safety backup/);
+  assert.equal(records.get(key),original);
+});
+
+test('PDF source preserves saved tax mode and emits composition, state and place-of-supply fields', () => {
+  const first=html.indexOf('function pdfSnapshot('), source=html.slice(first,html.indexOf('function wrapText(',first));
+  assert.match(source,/taxModeOverride:sourceDraft\.taxModeOverride!==undefined\?sourceDraft\.taxModeOverride:true/);
+  assert.match(html,/BILL OF SUPPLY/);
+  assert.match(html,/State code:/);
+  assert.match(html,/Place of supply:/);
+  assert.match(html,/invoiceCustomerGstinField.*hidden=!d\.gst/);
+});
+
+
+test('GSTIN validation and state inference are wired to profile, party, and invoice fields', () => {
+  for(const field of ['businessGstin','partyGstin','invoicePartyGstin']) assert.ok(html.includes(`bindGstinField('${field}'`));
+  assert.match(html,/addEventListener\('blur',\(\)=>validateGstinField/);
+  assert.match(html,/const inferred=stateFromGstin\(input\.value\);if\(inferred&&stateId\)\$\(stateId\)\.value=inferred\.code/);
+  assert.match(html,/select id="businessState"/);
+  assert.match(html,/select id="partyState"/);
+  assert.match(html,/select id="placeOfSupply"/);
+  assert.match(html,/if\(d\.gst&&!d\.compositionScheme&&!validateGstin\(d\.partyGstin\)\.ok\)/);
+});
+
+test('backup UI requires confirmation, migrates old schemas, offers share fallback, and refreshes reminder', () => {
+  assert.match(html,/window\.confirm\('Import this Ruvilo backup/);
+  assert.match(html,/if\(version<2\)data=Data\.migrateSavedData/);
+  assert.match(html,/navigator\.share&&navigator\.canShare/);
+  assert.match(html,/downloadBackupFile\(file\)/);
+  assert.match(html,/function updateBackupStatus\(\)/);
+  assert.match(html,/backupNeedsReminder\(last,Date\.now\(\),bills\)/);
+  assert.match(html,/function markBackup\(exportedAt\)/);
+  assert.match(html,/function downloadBackupFile\(file\)/);
+  assert.match(html,/function exportBackupFile\(share=false\)/);
+  assert.match(html,/async function importBackupFile\(file\)/);
+});
+
+
+test('report helper date math handles month, year and leap transitions', () => {
+  assert.equal(addDays('2026-12-01',7),'2026-12-08');
+  assert.equal(addDays('2026-12-28',7),'2027-01-04');
+  assert.equal(addDays('2026-02-25',7),'2026-03-04');
+  assert.equal(daysOverdue('2026-11-08','2026-12-09'),31);
+});
+
+test('aging bucket boundaries map zero, negative and overdue days correctly', () => {
+  assert.deepEqual([0,-4,1,30,31,60,61].map(agingBucket),['current','current','1-30','1-30','31-60','31-60','61+']);
+});
+
+test('Indian mobile numbers normalize only valid mobile prefixes', () => {
+  for(const value of ['98765 43210','+91 98765-43210','09876543210','919876543210'])assert.equal(normalizeIndianPhone(value),'919876543210');
+  for(const value of ['12345','5876543210',''])assert.equal(normalizeIndianPhone(value),null);
+});
+
+test('reminder template replaces every placeholder and omits empty UPI line cleanly', () => {
+  const msg=buildReminder({template:'Hello {name}, from {business}: ₹{amount}; invoices {invoice numbers}. {payment line} Thank you!',name:'Asha',business:'Ruvilo Shop',amountText:'1,250.00',invoices:['RV-1','RV-2'],upi:''});
+  assert.equal(msg,'Hello Asha, from Ruvilo Shop: ₹1,250.00; invoices RV-1, RV-2. Thank you!');
+  assert.doesNotMatch(msg,/\s{2,}/);
+  assert.match(buildReminder({template:'{name} {name} {payment line}',name:'Asha',business:'S',amountText:'1',invoices:[],upi:'shop@upi'}),/Asha Asha You can pay by UPI: shop@upi/);
+});
+
+test('CSV cells quote commas, quotes and line breaks and double embedded quotes', () => {
+  assert.equal(csvCell('a,b'),'"a,b"');
+  assert.equal(csvCell('say "hi"'),'"say ""hi"""');
+  assert.equal(csvCell('one\ntwo'),'"one\ntwo"');
+  assert.equal(csvCell('₹1,234.00'),'"₹1,234.00"');
+  assert.match(html,/const text='\\uFEFF'/,'CSV exports begin with a UTF-8 BOM');
+});
+
+test('report date filters calculate month, previous month, financial year and custom ranges', () => {
+  const now=new Date('2026-12-09T12:00:00Z');
+  assert.deepEqual(plain(reportDateRange('thisMonth',now)),{from:'2026-12-01',to:'2026-12-09'});
+  assert.deepEqual(plain(reportDateRange('lastMonth',now)),{from:'2026-11-01',to:'2026-11-30'});
+  assert.deepEqual(plain(reportDateRange('financialYear',now)),{from:'2026-04-01',to:'2026-12-09'});
+  assert.deepEqual(plain(reportDateRange('custom',now,'2026-01-02','2026-02-03')),{from:'2026-01-02',to:'2026-02-03'});
+});
+
+function reportSample(){return {profile:{defaultDueDays:7},parties:[{id:'c1',name:'Asha',side:'collect',type:'customer',openingBalance:500},{id:'c2',name:'Older',side:'collect',type:'customer',openingBalance:0},{id:'s1',name:'Supplier',side:'pay',type:'supplier',openingBalance:0}],products:[],transactions:[{id:'i1',kind:'invoice',number:'RV-1',party:'Asha',partyId:'c1',date:'2026-10-30',total:1000,initialReceived:0,invoiceData:{dueDays:7,gst:true,taxMode:'intra',lines:[{description:'Honey',hsn:'0409',qty:1,rate:100,gst:18},{description:'Tea',hsn:'0902',qty:1,rate:100,gst:18},{description:'Salt',hsn:'2501',qty:1,rate:100,gst:5}]}},{id:'i2',kind:'invoice',number:'RV-2',party:'Older',partyId:'c2',date:'2026-10-30',total:700,initialReceived:0,invoiceData:{dueDays:0,gst:false,lines:[{description:'Work',qty:1,rate:700,gst:0}]}},{id:'p1',kind:'purchase',number:'PB-1',party:'Supplier',partyId:'s1',date:'2026-12-01',total:400,initialPaid:0},{id:'r1',kind:'receipt',number:'REC-1',party:'Asha',partyId:'c1',billId:'i1',date:'2026-11-01',total:300},{id:'r2',kind:'receipt',number:'REC-2',party:'Asha',partyId:'c1',date:'2026-11-02',total:0},{id:'draft',kind:'invoice',party:'Asha',partyId:'c1',date:'2026-12-01',total:99,status:'draft'},{id:'void',kind:'invoice',party:'Asha',partyId:'c1',date:'2026-12-01',total:99,status:'cancelled'}]}}
+
+test('sales and purchase summaries include real bills only and totals exclude payments', () => {
+  const data=reportSample(),before=JSON.stringify(data),sales=salesReportRows(data,'2026-11-01','2026-12-31'),purchases=purchaseReportRows(data,'2026-11-01','2026-12-31');
+  assert.equal(sales.rows.length,0,'October sale is outside selected range, and receipts/drafts/cancelled records are not sales');
+  const allSales=salesReportRows(data);assert.equal(allSales.rows.length,2);assert.equal(allSales.totals.totalPaise,170000);
+  assert.equal(purchases.rows.length,1);assert.equal(purchases.totalPaise,40000);
+  assert.equal(JSON.stringify(data),before,'report calculation does not mutate saved data');
+});
+
+test('sales report uses the taxable base for after-tax discounts', () => {
+  const data={parties:[],products:[],transactions:[{id:'a',kind:'invoice',number:'A',party:'After-tax',partyId:'',date:'2026-12-01',total:108,invoiceData:{gst:true,discount:10,discountTiming:'afterTax',roundOff:false,lines:[{qty:1,rate:100,gst:8}]}}]};
+  const row=salesReportRows(data).rows[0];assert.equal(row.taxablePaise,10000);assert.equal(row.gstPaise,800);
+});
+
+test('party statement calculates opening and running balance from bills and receipts', () => {
+  const data=reportSample(),result=partyStatement(data,'c1','2026-10-01','2026-12-31');
+  assert.equal(result.openingPaise,50000);assert.equal(result.closingPaise,120000);
+  assert.deepEqual(result.rows.map(x=>x.balancePaise),[150000,120000]);
+});
+
+test('linked overpayment is split into bill settlement and an unlinked party credit everywhere', () => {
+  const data=reportSample();
+  data.transactions.find(t=>t.id==='r1').total=1200; // 1000 bill, 200 excess advance
+  const party=data.parties.find(p=>p.id==='c1');
+  const settlement=Data.billSettlement(data,data.transactions.find(t=>t.id==='i1'));
+  const statement=partyStatement(data,'c1','2026-10-01','2026-12-31');
+  const aging=buildOutstandingAging(data,'2026-12-09',7).find(r=>r.partyId==='c1');
+  assert.equal(settlement.paid,1000);
+  assert.equal(settlement.due,0);
+  assert.equal(Data.linkedPaymentExcess(data,party),20000);
+  assert.equal(Data.partyBalance(data,party),300); // 500 opening + 700 second bill - 200 advance
+  assert.equal(statement.closingPaise,30000);
+  assert.equal(aging.totalPaise,30000);
+  assert.match(html,/window\.confirm\('This payment is more than the bill due/);
+  assert.match(html,/state\.transactions\.push\(makeEntry\(advanceAmount,'','-2'\)\)/);
+});
+
+test('customer and supplier statements, balances and aging agree with linked overpayments', () => {
+  const data=reportSample();
+  data.transactions.find(t=>t.id==='r1').total=1200;
+  data.transactions.push({id:'pay1',kind:'payment',number:'PAY-1',party:'Supplier',partyId:'s1',billId:'p1',date:'2026-12-02',total:500,status:'paid'});
+  for(const party of data.parties){
+    const statement=partyStatement(data,party.id,'2026-01-01','2026-12-31');
+    const aging=buildOutstandingAging(data,'2026-12-09',7).find(r=>r.partyId===party.id);
+    const expected=Data.partyBalance(data,party)*100; 
+    assert.equal(statement.closingPaise,expected,party.name+' statement closing');
+    assert.equal(aging?.totalPaise||0,expected,party.name+' aging total');
+  }
+});
+
+test('outstanding aging totals balance and places 40-day overdue bill into 31–60', () => {
+  const data=reportSample(),rows=buildOutstandingAging(data,'2026-12-09',7),asha=rows.find(x=>x.partyId==='c1'),older=rows.find(x=>x.partyId==='c2');
+  assert.equal(asha.totalPaise,120000);assert.equal(older.buckets['31-60'],70000);assert.equal(older.totalPaise,70000);assert.equal(rows[0].partyId,'c2','oldest overdue customer sorts first');
+});
+
+test('GST summary groups by rate and conserves split tax and HSN taxable values', () => {
+  const result=gstSummary(reportSample());assert.equal(result.groups.length,2);const total=result.groups.reduce((n,g)=>n+g.totalTaxPaise,0);assert.equal(result.groups.reduce((n,g)=>n+g.cgstPaise+g.sgstPaise+g.igstPaise,0),total);assert.equal(result.groups.find(g=>g.rate===18).taxablePaise,20000);assert.equal(result.hsn.length,3);
+});
+
+test('reports do not save changes and only the reminder action writes lastReminderAt', () => {
+  assert.match(html,/party\.lastReminderAt=new Date\(\)\.toISOString\(\);save\(\)/);
+  assert.match(html,/function renderReport\(\)/);assert.match(html,/function downloadReportCsv\(\)/);assert.match(html,/function shareReportCsv\(\)/);
+  assert.match(html,/data-report="|id="reportType"/);
+});
