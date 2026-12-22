@@ -1,5 +1,5 @@
 /* Keep this value aligned with BUILD_ID in index.html. */
-const BUILD_ID = '2026-12-17.4';
+const BUILD_ID = '2026-12-22';
 const CACHE_PREFIX = 'ruvilo-';
 const CACHE_NAME = `${CACHE_PREFIX}${BUILD_ID}`;
 const PRECACHE_URLS = [
