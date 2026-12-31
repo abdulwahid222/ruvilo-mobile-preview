@@ -1,6 +1,20 @@
 # Ruvilo Business Desk MVP
 
-The hosted visual preview is at https://abdulwahid222.github.io/ruvilo-mobile-preview/. Use sample data only. Bills and profiles are stored only in that browser on that device until cloud sync is added. Backups can be exported and imported as JSON; there is no shared database or login yet.
+Ruvilo is an early-stage, mobile-friendly business billing and record-keeping prototype built as a static web app with HTML, CSS, and JavaScript.
+
+The hosted visual preview is at https://abdulwahid222.github.io/ruvilo-mobile-preview/. Use fictional sample data only. Bills and profiles are stored only in that browser on that device until cloud sync is added. Backups can be exported and imported as JSON; there is no shared database or login yet.
+
+## Project status
+
+This repository contains a working MVP/preview, not production accounting or GST-filing software. Review the limitations below before relying on any figures or tax summaries. There is currently no automated test suite or documented build process.
+
+## Run locally
+
+For a quick UI preview, open `index.html` in a modern browser. To test service-worker, offline, or installable-app behaviour, serve the repository through a local HTTP server or use the HTTPS hosted preview.
+
+## Contributing
+
+Bug reports and focused improvements are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull request. Use fictional data only; never publish real customer or business records.
 
 ## Included
 
